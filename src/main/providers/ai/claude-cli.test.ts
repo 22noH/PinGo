@@ -1,0 +1,68 @@
+// providers/ai/claude-cli.test.ts — 가짜 claude 를 실제로 띄워 비정상 종료·멈춤 처리를 확인한다.
+// Windows 예외 종료 코드를 재현해야 하므로 Windows 에서만 돈다.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
+import { ClaudeCLIProvider } from './claude-cli';
+import { CliCrashError } from './cli-crash';
+
+const skip = process.platform !== 'win32';
+
+/** body 를 실행하는 가짜 claude.cmd 로 리뷰 1건을 돌린다 — npm 설치본(.cmd, shell 경유)과 같은 경로 */
+async function runFake(body: string, idleMs?: number, prompt = 'p'): Promise<{ done?: string; err?: Error; argv: string[] }> {
+  const dir = mkdtempSync(path.join(tmpdir(), 'pingo-fake-'));
+  const out = path.join(dir, 'argv.json');
+  writeFileSync(path.join(dir, 'fake.js'),
+    `require('fs').writeFileSync(${JSON.stringify(out)}, JSON.stringify(process.argv.slice(2)));\n`
+    + `const say = (o) => console.log(JSON.stringify(o));\n${body}`);
+  const cmd = path.join(dir, 'claude.cmd');
+  writeFileSync(cmd, `@"${process.execPath}" "%~dp0fake.js" %*\r\n`);
+  try {
+    const r = await new Promise<{ done?: string; err?: Error }>((resolve) => {
+      new ClaudeCLIProvider({ type: 'claude-cli', execPath: cmd }, idleMs).streamReview(
+        prompt, () => undefined, (t) => resolve({ done: t ?? '' }), (err) => resolve({ err }),
+      );
+    });
+    const argv = JSON.parse(await (await import('node:fs/promises')).readFile(out, 'utf-8')) as string[];
+    return { ...r, argv };
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* 임시 폴더 */ }
+  }
+}
+
+test('0xC0000005 로 죽으면 CliCrashError', { skip }, async () => {
+  const { err } = await runFake('process.exit(3221225477);');
+  assert.ok(err instanceof CliCrashError, String(err));
+  assert.match(err.message, /0xC0000005/);
+});
+
+test('큰 프롬프트를 읽기 전에 죽어도(EPIPE) 앱 예외 없이 CliCrashError', { skip }, async () => {
+  const { err } = await runFake('process.exit(3221225477);', undefined, 'x'.repeat(5_000_000));
+  assert.ok(err instanceof CliCrashError, String(err));
+});
+
+test('일반 실패(exit 1)는 비정상 종료로 취급하지 않는다', { skip }, async () => {
+  const { err } = await runFake('process.exit(1);');
+  assert.ok(err && !(err instanceof CliCrashError));
+});
+
+test('최종 결과를 받은 뒤 종료하다 죽으면 그 결과를 쓴다', { skip }, async () => {
+  const { done, err } = await runFake(
+    `say({ type: 'result', result: '리뷰 본문' }); process.exitCode = 3221225477;`,
+  );
+  assert.equal(err, undefined);
+  assert.equal(done, '리뷰 본문');
+});
+
+test('출력이 끊긴 채 멈추면 죽이고 CliCrashError 로 알린다', { skip }, async () => {
+  const { err } = await runFake('setInterval(() => undefined, 1000);', 1_500);
+  assert.ok(err instanceof CliCrashError, String(err));
+  assert.match(err.message, /응답 없음/);
+});
+
+test('shell 경유에서도 빈 --tools 값이 claude 까지 전달된다', { skip }, async () => {
+  const { argv } = await runFake(`say({ type: 'result', result: 'ok' });`);
+  assert.equal(argv[argv.indexOf('--tools') + 1], '');
+});

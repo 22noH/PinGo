@@ -10,27 +10,38 @@ import type {
 } from '../../../shared/types';
 import { CLAUDE_INSTALL_URL } from '../../../shared/constants';
 import type { AIProvider, AIStreamHandle } from './ai-provider';
+import { buildClaudeArgs, THROTTLE_SETTINGS } from './claude-args';
 import { createStreamJsonParser } from './claude-stream-json';
+import { CliCrashError, isCrashExitCode, killTree } from './cli-crash';
 import { resolveCliExecPath, needsShell } from './cli-resolver';
 
 /**
- * system 지시문을 임시 파일로 써서 `--append-system-prompt-file` 로 넘긴다.
- * 인자로 직접 주면 Windows 에서 .cmd 경유(shell) 실행 시 줄바꿈·따옴표에 깨진다.
- * @returns 파일 경로와 정리 함수. 쓰기 실패면 null — 프롬프트 앞머리로 폴백.
+ * 이 시간 동안 출력이 한 줄도 없으면 멈춘 것으로 보고 죽인다 — 안 그러면 리뷰 자리와 클론 슬롯을
+ * 무한정 쥔다(20261222: 검증 1건이 2시간 넘게 진행 중). max effort 의 긴 사고는 넘길 만큼 길게.
  */
-function writeSystemPromptFile(system: string): { file: string; cleanup: () => void } | null {
+const IDLE_TIMEOUT_MS = 30 * 60_000;
+
+/**
+ * system 지시문과 설정(호출 간격 훅)을 임시 파일로 써서 경로로 넘긴다.
+ * 인자로 직접 주면 Windows 에서 .cmd 경유(shell) 실행 시 줄바꿈·따옴표에 깨진다.
+ * @returns 파일 경로와 정리 함수. 쓰기 실패면 null — system 은 프롬프트 앞머리로 폴백.
+ */
+function writeArgFiles(system?: string): { system?: string; settings: string; cleanup: () => void } | null {
   try {
     const dir = mkdtempSync(path.join(tmpdir(), 'pingo-sys-'));
+    const settings = path.join(dir, 'settings.json');
+    writeFileSync(settings, JSON.stringify(THROTTLE_SETTINGS), 'utf-8');
     const file = path.join(dir, 'system.md');
-    writeFileSync(file, system, 'utf-8');
+    if (system) writeFileSync(file, system, 'utf-8');
     return {
-      file,
+      system: system ? file : undefined,
+      settings,
       cleanup: (): void => {
         try { rmSync(dir, { recursive: true, force: true }); } catch { /* 임시 파일 — 무시 */ }
       },
     };
   } catch (err) {
-    log.warn(`claude-cli: system prompt 파일 생성 실패 — 프롬프트 앞머리로 폴백: ${String(err)}`);
+    log.warn(`claude-cli: 인자 파일 생성 실패 — 프롬프트 앞머리로 폴백: ${String(err)}`);
     return null;
   }
 }
@@ -38,7 +49,7 @@ function writeSystemPromptFile(system: string): { file: string; cleanup: () => v
 export class ClaudeCLIProvider implements AIProvider {
   readonly config: ClaudeCLIConfig;
 
-  constructor(config: ClaudeCLIConfig) {
+  constructor(config: ClaudeCLIConfig, private readonly idleTimeoutMs = IDLE_TIMEOUT_MS) {
     this.config = config;
   }
 
@@ -53,29 +64,21 @@ export class ClaudeCLIProvider implements AIProvider {
     const execPath = resolveCliExecPath('claude', this.config.execPath);
     const useShell = needsShell(execPath);
 
-    const args: string[] = ['-p', '--output-format', 'stream-json', '--verbose'];
     const model = (this.config.model ?? '').trim();
-    if (model) args.push('--model', model);
     const effort = (this.config.effort ?? '').trim();
-    if (effort) args.push('--effort', effort);
-    // 자동 리뷰가 클론한 저장소에서 실행될 때만 — 파일 열람과 git diff 를 프롬프트 없이 허용.
-    // 이게 없으면 -p(비대화) 모드에서 도구 사용이 막혀 "확인하지 못한 파일" 로만 끝난다.
-    if (cwd) {
-      args.push(
-        '--allowedTools', 'Read', 'Grep', 'Glob',
-        'Bash(git diff:*)', 'Bash(git log:*)', 'Bash(git show:*)', 'Bash(git status:*)',
-      );
-    }
     // 역할·한국어·양식 지시는 시스템 프롬프트에 덧붙인다. 사용자 메시지(diff 수만 자)에 섞어
     // 보내면 CLI 자체 시스템 프롬프트(영어·간결체)에 밀려 영어 리뷰가 나온다.
-    const sysFile = system ? writeSystemPromptFile(system) : null;
-    if (sysFile) args.push('--append-system-prompt-file', sysFile.file);
-    const stdinText = system && !sysFile ? `${system}\n\n${prompt}` : prompt;
+    const files = writeArgFiles(system);
+    const args = buildClaudeArgs({
+      hasRepo: cwd !== undefined, useShell, model, effort,
+      systemFile: files?.system, settingsFile: files?.settings,
+    });
+    const stdinText = system && !files ? `${system}\n\n${prompt}` : prompt;
 
     log.info(
       `claude-cli: spawning ${execPath}${useShell ? ' (via shell)' : ''} ` +
       `model=${model || '(default)'} effort=${effort || '(default)'}` +
-      `${cwd ? ` cwd=${cwd}` : ''}${sysFile ? ' system=file' : ''}`,
+      `${cwd ? ` cwd=${cwd}` : ' tools=off'}${files?.system ? ' system=file' : ''}`,
     );
 
     const proc = spawn(
@@ -87,6 +90,20 @@ export class ClaudeCLIProvider implements AIProvider {
     let aborted = false;
     let errored = false;
     let lineBuffer = '';
+
+    let idleTimer: NodeJS.Timeout | undefined;
+    const armIdleTimer = (): void => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (aborted || errored) return;
+        errored = true;
+        const min = Math.round(this.idleTimeoutMs / 60_000);
+        log.warn(`claude-cli: ${min}분간 출력 없음 — 강제 종료 (pid=${proc.pid ?? '-'})`);
+        killTree(proc);
+        onError(new CliCrashError(`claude 응답 없음 (${min}분) — 강제 종료`));
+      }, this.idleTimeoutMs);
+    };
+    armIdleTimer();
 
     const parser = createStreamJsonParser({
       onChunk,
@@ -100,6 +117,7 @@ export class ClaudeCLIProvider implements AIProvider {
     });
 
     proc.stdout.on('data', (data: Buffer) => {
+      armIdleTimer();
       lineBuffer += data.toString('utf-8');
       const lines = lineBuffer.split('\n');
       lineBuffer = lines.pop() ?? '';
@@ -112,7 +130,8 @@ export class ClaudeCLIProvider implements AIProvider {
 
     proc.on('error', (err: NodeJS.ErrnoException) => {
       errored = true;
-      sysFile?.cleanup();
+      clearTimeout(idleTimer);
+      files?.cleanup();
       if (err.code === 'ENOENT') {
         onError(
           new Error(
@@ -126,7 +145,8 @@ export class ClaudeCLIProvider implements AIProvider {
     });
 
     proc.on('close', (code: number | null) => {
-      sysFile?.cleanup();
+      clearTimeout(idleTimer);
+      files?.cleanup();
       if (lineBuffer.length > 0) {
         parser.handleLine(lineBuffer);
         lineBuffer = '';
@@ -136,17 +156,25 @@ export class ClaudeCLIProvider implements AIProvider {
         return;
       }
       if (errored) return;
-      if (code === 0) {
-        const final = parser.finalText();
+      const final = parser.finalText();
+      const crashed = isCrashExitCode(code);
+      if (crashed) log.warn(`claude-cli: 비정상 종료 code=${code ?? 'null'} 최종 결과 ${final === undefined ? '없음' : '있음'}`);
+      // 최종 결과까지 받아 놓고 종료하다 죽은 경우는 성공으로 친다
+      if (code === 0 || (crashed && final !== undefined)) {
         if (final !== undefined && final !== parser.streamedText()) {
           log.info(`claude-cli: 도구 사용 중 진행 서술 ${parser.streamedText().length - final.length}자 제외 — result 텍스트를 본문으로`);
         }
         onDone(final);
+      } else if (crashed && code !== null) {
+        onError(CliCrashError.fromExitCode('claude', code));
       } else {
         onError(new Error(`claude exited with code ${code ?? 'null'}`));
       }
     });
 
+    // 프롬프트를 다 읽기 전에 claude 가 죽으면 EPIPE 가 온다 — 안 받으면 앱 전체의 예외가 된다.
+    // 결과 보고는 close 가 한다.
+    proc.stdin.on('error', (err) => log.warn(`claude-cli: stdin 오류: ${err.message}`));
     try {
       proc.stdin.write(stdinText, 'utf-8');
       proc.stdin.end();
@@ -160,8 +188,9 @@ export class ClaudeCLIProvider implements AIProvider {
       abort: (): void => {
         if (proc.exitCode !== null) return;
         aborted = true;
-        proc.kill('SIGTERM');
-        log.info('claude-cli: SIGTERM sent');
+        clearTimeout(idleTimer);
+        killTree(proc);
+        log.info('claude-cli: 중단 요청 — 프로세스 종료');
       },
     };
   }

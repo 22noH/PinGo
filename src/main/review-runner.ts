@@ -6,12 +6,21 @@ import type { AIProvider, AIStreamHandle } from './providers/ai/ai-provider';
 
 /** 저장소 클론 없이 diff 만으로 리뷰할 때의 소스 접근 지침 */
 const SOURCE_DIFF_ONLY = '로컬 파일을 읽으려 하지 말고 아래 제공된 diff 만으로 리뷰하세요.';
+/**
+ * 도구 호출을 묶게 하는 지침. 짧은 검색이 줄줄이 이어지면 보안 프로그램이 깔린 PC 에서
+ * claude 가 죽는다(claude-args.ts 참고). 보는 범위가 아니라 호출 횟수를 줄이라는 뜻이다.
+ */
+export const BATCH_TOOLS_RULE =
+  `- 도구 호출은 묶으세요: 찾을 이름이 여러 개면 Grep 한 번에 \`A|B|C\` 정규식으로 찾고,
+  서로 기다릴 필요 없는 Grep/Read 는 한 응답에서 함께 호출하세요. 짧은 검색을 하나씩 이어 치지 마세요.
+  확인 범위를 줄이라는 뜻이 아닙니다 — 호출부는 그대로 전부 확인하되 호출 횟수만 줄이세요.`;
 /** 자동 리뷰가 브랜치를 클론해 cwd 로 넘긴 경우의 소스 접근 지침 */
 const sourceWithRepo = (targetBranch: string): string =>
   `현재 작업 디렉터리에 이 브랜치의 저장소가 클론되어 있고, 파일 열람과 git 조회가 허용돼 있습니다.
 - diff 만으로 판단이 어려운 지적은 파일을 직접 읽어 호출부·타입 정의·테스트까지 확인하고 쓰세요.
 - 아래 "변경 파일" 은 분량 때문에 일부가 생략·절단됩니다. 전체 변경은 직접 확인하세요:
   \`git diff origin/${targetBranch || 'HEAD~1'}...HEAD\` (파일 목록만: \`--stat\`, 특정 파일: \`-- <경로>\`)
+${BATCH_TOOLS_RULE}
 - 따라서 "확인하지 못한 파일" 은 원칙적으로 없어야 합니다. 정말 확인이 불가능했을 때만 그 사유와 함께 적으세요.`;
 
 const systemPrompt = (hasRepo: boolean, targetBranch: string): string => `당신은 시니어 코드 리뷰어입니다. 아래 MR/PR 변경 사항을 분석하고

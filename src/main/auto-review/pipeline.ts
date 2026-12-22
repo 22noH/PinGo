@@ -8,6 +8,7 @@ import log from 'electron-log';
 import type Store from 'electron-store';
 import type { AIConfig, AppSettings, GitConfig, ReviewItemSummary, StoreSchema } from '../../shared/types';
 import { DEFAULT_SLOTS_PER_PROJECT } from '../../shared/constants';
+import { runWithCrashRetry, type CrashRetryResult } from './ai-retry';
 import type { AutoReviewRequest, SetPhase } from './orchestrator';
 import { isResolved, reviewableDiscussions } from './orchestrator';
 import { COMMENT_HEADER, isCleanReview, settleClean } from './clean';
@@ -19,6 +20,8 @@ import { createGitProvider } from '../providers/git/git-provider';
 import { buildPrompt, runReview, type ReviewPrompt } from '../review-runner';
 
 const MAX_CACHED_REVIEW_CHARS = 200_000;
+/** 저장소를 못 열고 끝낸 결과에 붙이는 안내 — 읽는 사람이 근거의 범위를 알게 */
+const DEGRADED_NOTE = '\n\n> ℹ️ AI 실행기가 반복 종료되어, 저장소 열람 없이 diff 만으로 확인한 결과입니다.';
 
 export interface AutoReviewPayload {
   item: ReviewItemSummary;
@@ -127,6 +130,33 @@ function runAI(ai: AIConfig, prompt: ReviewPrompt, cwd: string | undefined, sign
   });
 }
 
+/**
+ * 실행기가 죽으면 다시 돌리고, 계속 죽으면 도구 없이 diff 만으로 끝낸다(ai-retry.ts).
+ * @param diffPrompt diff 전용 프롬프트 — 마지막 시도에만 필요해서 그때 만든다
+ */
+function runAIWithRetry(o: {
+  ai: AIConfig;
+  prompt: ReviewPrompt;
+  diffPrompt: () => ReviewPrompt | Promise<ReviewPrompt>;
+  dir: string | undefined;
+  signal: AbortSignal;
+  phase: string;
+  setPhase: SetPhase;
+}): Promise<CrashRetryResult> {
+  o.setPhase(o.phase);
+  return runWithCrashRetry({
+    hasRepo: o.dir !== undefined,
+    signal: o.signal,
+    run: async (mode) => (mode === 'repo'
+      ? runAI(o.ai, o.prompt, o.dir, o.signal)
+      : runAI(o.ai, await o.diffPrompt(), undefined, o.signal)),
+    onRetry: (next, total, err) => {
+      log.warn(`auto-review: ${err.message} — 재시도 ${next}/${total} (${o.phase})`);
+      o.setPhase(`${o.phase} · 재시도 ${next}/${total}`);
+    },
+  });
+}
+
 /** 검증 실행: 해결된 스레드 각각에 대해 "진짜 고쳐졌나" 만 AI 로 판정 */
 async function runVerify(
   req: AutoReviewRequest<AutoReviewPayload>,
@@ -135,7 +165,8 @@ async function runVerify(
 ): Promise<ReviewOutcome> {
   const { item, cfg, ai, verifyThreadIds } = req.payload;
   setPhase('토론 조회');
-  const discussions = await createGitProvider(cfg).fetchDiscussions(item);
+  const provider = createGitProvider(cfg);
+  const discussions = await provider.fetchDiscussions(item);
   const targets = discussions.filter((d) => verifyThreadIds?.includes(d.id));
   if (targets.length === 0) return { kind: 'verify', verdicts: [] }; // 이력에 "대상 없음" 만 남긴다
   // 저장소는 필수 — 준비 실패는 답글 없이 실패로 던진다(트레이 ❌ + 사유, 백오프 후 자동 재시도).
@@ -146,9 +177,18 @@ async function runVerify(
     const verdicts: ThreadVerdict[] = [];
     for (const [i, d] of targets.entries()) {
       if (signal.aborted) throw new Error('중단됨');
-      setPhase(`AI 검증 ${i + 1}/${targets.length}`);
-      const out = await runAI(ai, buildVerifyPrompt(d, item.targetBranch), workspace.dir, signal);
-      verdicts.push({ ...parseVerdict(d.id, out), resolvedAt: d.resolvedAt });
+      const { text, degraded } = await runAIWithRetry({
+        ai, signal, setPhase, dir: workspace.dir,
+        phase: `AI 검증 ${i + 1}/${targets.length}`,
+        prompt: buildVerifyPrompt(d, item.targetBranch),
+        diffPrompt: async () =>
+          buildVerifyPrompt(d, item.targetBranch, buildPrompt(await provider.fetchChanges(item)).user),
+      });
+      const verdict = parseVerdict(d.id, text);
+      // 코드를 다 못 본 채 "판단 불가" 로 수용하면 다시는 검증되지 않는다 — 실패로 남겨 백오프 후 재시도
+      if (degraded && verdict.fixed === null) throw new Error('AI 실행기 반복 종료 — diff 만으로는 판정 불가');
+      if (degraded) verdict.reply += DEGRADED_NOTE;
+      verdicts.push({ ...verdict, resolvedAt: d.resolvedAt });
     }
     return { kind: 'verify', verdicts };
   } finally {
@@ -182,11 +222,14 @@ export async function runOne(
     if (signal.aborted) throw new Error('중단됨');
     // 이전 리뷰가 있으면(재리뷰) 프롬프트에 포함 — 지적별 해결 여부를 명시한 리뷰가 나온다
     const prevReview = (store.get('reviewCache') ?? {})[item.id]?.markdown;
-    const prompt = buildPrompt(full, prevReview, workspace !== null);
-    setPhase(workspace ? 'AI 리뷰 (저장소 열람)' : 'AI 리뷰 (diff 만)');
-    const markdown = await runAI(ai, prompt, workspace?.dir, signal);
-    if (!markdown.trim()) throw new Error('빈 리뷰 결과');
-    return { kind: 'review', markdown, resolvedThreadIds };
+    const { text, degraded } = await runAIWithRetry({
+      ai, signal, setPhase, dir: workspace?.dir,
+      phase: workspace ? 'AI 리뷰 (저장소 열람)' : 'AI 리뷰 (diff 만)',
+      prompt: buildPrompt(full, prevReview, workspace !== null),
+      diffPrompt: () => buildPrompt(full, prevReview, false),
+    });
+    if (!text.trim()) throw new Error('빈 리뷰 결과');
+    return { kind: 'review', markdown: degraded ? text + DEGRADED_NOTE : text, resolvedThreadIds };
   } finally {
     // 슬롯은 지우지 않는다 — 재사용이 이 설계의 전부다. 반납만 한다.
     workspace?.release();

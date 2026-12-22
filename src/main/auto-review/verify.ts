@@ -7,7 +7,7 @@ import log from 'electron-log';
 import type Store from 'electron-store';
 import type { Discussion, ReviewItemSummary, StoreSchema } from '../../shared/types';
 import type { GitProvider } from '../providers/git/git-provider';
-import type { ReviewPrompt } from '../review-runner';
+import { BATCH_TOOLS_RULE, type ReviewPrompt } from '../review-runner';
 
 export const VERIFY_HEADER = '🤖 **Pingo 해결 검증**';
 
@@ -21,26 +21,34 @@ export interface ThreadVerdict {
   resolvedAt?: string;
 }
 
+/** 저장소가 클론된 cwd 에서 검증할 때의 코드 확인 지침 */
+const verifyWithRepo = (targetBranch: string): string =>
+  `현재 작업 디렉터리에 이 브랜치의 저장소가 클론되어 있습니다. 파일 열람과 git 조회로
+스레드의 지적이 최신 코드에서 실제로 해결됐는지만 확인하세요.
+(전체 변경: \`git diff origin/${targetBranch || 'HEAD~1'}...HEAD\`)
+${BATCH_TOOLS_RULE}`;
+/** 도구 없이 diff 만으로 검증할 때 — 안 보이는 코드를 추측해 "해결" 로 닫지 않게 한다 */
+const VERIFY_DIFF_ONLY = `아래 제공된 최신 diff 만으로 스레드의 지적이 실제로 해결됐는지만 확인하세요.
+diff 에 근거가 안 보이면 추측하지 말고 "판정: 확인 불가" 라고 쓰세요.`;
+
 /**
- * 검증 프롬프트 — 저장소가 클론된 cwd 에서 실행되는 전제.
- * 역할·출력 규칙은 system 으로(CLI 의 자체 시스템 프롬프트에 덧붙어 우선 적용),
+ * 검증 프롬프트. 역할·출력 규칙은 system 으로(CLI 의 자체 시스템 프롬프트에 덧붙어 우선 적용),
  * 스레드 내용은 user 로 나눈다.
+ * @param diff 있으면 저장소 열람 대신 이 diff 만으로 판정하게 한다 — 실행기가 반복해 죽을 때의 마지막 시도
  */
-export function buildVerifyPrompt(d: Discussion, targetBranch: string): ReviewPrompt {
+export function buildVerifyPrompt(d: Discussion, targetBranch: string, diff?: string): ReviewPrompt {
   const notes = d.notes
     .map((n) => `- **${n.author.name}**: ${n.body.slice(0, 1000)}`)
     .join('\n');
   const system = `당신은 시니어 코드 리뷰어입니다. 코드 리뷰 스레드가 방금 "해결됨" 으로 표시되었습니다.
-현재 작업 디렉터리에 이 브랜치의 저장소가 클론되어 있습니다. 파일 열람과 git 조회로
-스레드의 지적이 최신 코드에서 실제로 해결됐는지만 확인하세요.
-(전체 변경: \`git diff origin/${targetBranch || 'HEAD~1'}...HEAD\`)
+${diff === undefined ? verifyWithRepo(targetBranch) : VERIFY_DIFF_ONLY}
 새로운 리뷰나 스레드와 무관한 지적은 하지 마세요.
 
 **출력 규칙** — 최종 답변은 반드시 **한국어**로, 아래 두 줄만, 첫 글자부터 바로.
 파일을 살펴보는 동안의 진행 서술("확인해보겠습니다", "I'll look at…")은 출력하지 마세요.
 판정: 해결
 사유: 한두 문장. 판정이 "판정: 미해결" 인 경우 무엇이 남았는지 \`파일경로:라인\` 으로.`;
-  const user = `## 검증 대상 스레드\n${notes}`;
+  const user = `## 검증 대상 스레드\n${notes}${diff === undefined ? '' : `\n\n${diff}`}`;
   return { system, user };
 }
 
