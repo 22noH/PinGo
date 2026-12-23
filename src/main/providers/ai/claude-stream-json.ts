@@ -4,17 +4,23 @@
 // 진행 서술("I'll start by looking at…")도 assistant 텍스트로 내보낸다. 이걸 전부 이어 붙이면
 // 리뷰 댓글 앞머리에 영어 서술이 붙는다(20260914 리포트). result 이벤트의 텍스트가 최종 답변이므로
 // 스트리밍은 그대로 하되, 완료 시점엔 finalText() 를 리뷰 본문으로 쓴다.
+//
+// result 는 여러 번 올 수 있다. 답변 뒤에 백그라운드 명령이 끝나거나 끊기면 CLI 가 모델을 다시 불러
+// 추신을 받는다. 마지막 것만 쓰면 리뷰가 추신으로 덮이므로 온 순서대로 이어 붙인다.
 
 interface ContentBlock {
   type: string;
   text?: string;
+  /** tool_use 의 id / tool_result 가 가리키는 tool_use 의 id */
+  id?: string;
+  tool_use_id?: string;
 }
 
 interface StreamJsonEvent {
   type: string;
   subtype?: string;
   text?: string;
-  message?: { content?: ContentBlock[] };
+  message?: { content?: ContentBlock[] | string };
   result?: string;
   is_error?: boolean;
   error?: { message?: string };
@@ -23,12 +29,14 @@ interface StreamJsonEvent {
 export interface StreamJsonParser {
   /** stdout 한 줄 처리 */
   handleLine(line: string): void;
-  /** result 이벤트의 최종 텍스트 — 아직 안 왔으면 undefined */
+  /** result 이벤트의 최종 텍스트(여러 번 왔으면 전부) — 아직 안 왔으면 undefined */
   finalText(): string | undefined;
   /** 지금까지 onChunk 로 내보낸 텍스트 전체 */
   streamedText(): string;
   /** 에러 이벤트가 있었는지 */
   errored(): boolean;
+  /** 도구 호출의 결과를 기다리는 중인지 — 이때의 침묵은 멈춘 게 아니라 명령이 도는 것이다 */
+  toolRunning(): boolean;
 }
 
 export function createStreamJsonParser(cb: {
@@ -38,7 +46,8 @@ export function createStreamJsonParser(cb: {
   onSkip?: (line: string) => void;
 }): StreamJsonParser {
   let streamed = '';
-  let final: string | undefined;
+  const results: string[] = [];
+  const runningTools = new Set<string>();
   let errored = false;
 
   const emit = (text: string): void => {
@@ -57,10 +66,16 @@ export function createStreamJsonParser(cb: {
       return;
     }
     // 1) assistant 메시지의 content 블록에서 텍스트 추출 (실제 Claude CLI stream-json 포맷)
-    if (event.type === 'assistant' && event.message?.content) {
-      for (const c of event.message.content) {
+    const content = event.message?.content;
+    if (event.type === 'assistant' && Array.isArray(content)) {
+      for (const c of content) {
         if (c.type === 'text' && typeof c.text === 'string' && c.text.length > 0) emit(c.text);
+        if (c.type === 'tool_use' && c.id) runningTools.add(c.id);
       }
+      return;
+    }
+    if (event.type === 'user' && Array.isArray(content)) {
+      for (const c of content) if (c.type === 'tool_result' && c.tool_use_id) runningTools.delete(c.tool_use_id);
       return;
     }
     // 2) 레거시/단순 포맷: {type: 'text', text: '...'}
@@ -76,7 +91,7 @@ export function createStreamJsonParser(cb: {
         return;
       }
       if (typeof event.result === 'string' && event.result.length > 0) {
-        final = event.result;
+        if (!results.includes(event.result)) results.push(event.result);
         if (streamed.length === 0) emit(event.result);
       }
       return;
@@ -90,8 +105,9 @@ export function createStreamJsonParser(cb: {
 
   return {
     handleLine,
-    finalText: () => final,
+    finalText: () => (results.length > 0 ? results.join('\n\n') : undefined),
     streamedText: () => streamed,
     errored: () => errored,
+    toolRunning: () => runningTools.size > 0,
   };
 }

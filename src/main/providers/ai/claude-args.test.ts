@@ -1,7 +1,9 @@
 // providers/ai/claude-args.test.ts — 리뷰용 claude 가 하위 에이전트·MCP 없이, 간격을 두고 도는지.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildClaudeArgs, REPO_TOOLS, THROTTLE_SETTINGS, TOOL_CALL_GAP_SEC } from './claude-args';
+import {
+  buildClaudeArgs, COMMAND_TIMEOUT_MS, REPO_TOOLS, REVIEW_ENV, THROTTLE_SETTINGS, TOOL_CALL_GAP_SEC,
+} from './claude-args';
 
 /** `--flag` 바로 뒤 값 */
 const valueOf = (args: string[], flag: string): string | undefined => {
@@ -52,4 +54,11 @@ test('호출 간격 훅: 모든 도구 호출 전에 쉰다', () => {
   const [entry] = THROTTLE_SETTINGS.hooks.PreToolUse;
   assert.equal(entry.matcher, '*');
   assert.equal(entry.hooks[0].command, `sleep ${TOOL_CALL_GAP_SEC}`);
+});
+
+test('명령은 백그라운드로 넘어가지 않고, 10분 제한 없이 끝까지 기다린다', () => {
+  assert.equal(REVIEW_ENV.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS, '1');
+  assert.ok(COMMAND_TIMEOUT_MS > 10 * 60_000);
+  assert.equal(REVIEW_ENV.BASH_DEFAULT_TIMEOUT_MS, String(COMMAND_TIMEOUT_MS));
+  assert.equal(REVIEW_ENV.BASH_MAX_TIMEOUT_MS, String(COMMAND_TIMEOUT_MS));
 });

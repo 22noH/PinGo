@@ -65,3 +65,29 @@ test('JSON 이 아닌 줄과 빈 줄은 무시한다', () => {
   assert.equal(h.chunks.length, 0);
   assert.equal(h.errors.length, 0);
 });
+
+// 백그라운드 명령이 끝나거나 끊기면 CLI 가 답변을 한 번 더 보낸다. 마지막 것만 쓰면 리뷰 본문이 사라지고
+// "리뷰 내용은 그대로입니다" 라는 추신만 댓글로 달린다(20261223 리포트).
+test('result 가 여러 번 오면 전부 본문에 남긴다 — 추신이 리뷰를 덮지 않는다', () => {
+  const p = createStreamJsonParser({ onChunk: () => undefined, onError: () => undefined });
+  p.handleLine(JSON.stringify({ type: 'result', result: '## 종합 평가\n본문' }));
+  p.handleLine(JSON.stringify({ type: 'result', result: '검색이 중단됐지만 판정은 그대로입니다.' }));
+  assert.equal(p.finalText(), '## 종합 평가\n본문\n\n검색이 중단됐지만 판정은 그대로입니다.');
+});
+
+test('같은 result 가 반복되면 한 번만 남긴다', () => {
+  const p = createStreamJsonParser({ onChunk: () => undefined, onError: () => undefined });
+  for (let i = 0; i < 2; i++) p.handleLine(JSON.stringify({ type: 'result', result: '본문' }));
+  assert.equal(p.finalText(), '본문');
+});
+
+test('도구 실행 중인지 안다 — 결과가 올 때까지 true', () => {
+  const p = createStreamJsonParser({ onChunk: () => undefined, onError: () => undefined });
+  assert.equal(p.toolRunning(), false);
+  p.handleLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'a' }, { type: 'tool_use', id: 'b' }] } }));
+  assert.equal(p.toolRunning(), true);
+  p.handleLine(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'a' }] } }));
+  assert.equal(p.toolRunning(), true, '아직 b 가 남았다');
+  p.handleLine(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'b' }] } }));
+  assert.equal(p.toolRunning(), false);
+});

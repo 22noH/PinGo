@@ -28,6 +28,19 @@ export const THROTTLE_SETTINGS = {
   },
 };
 
+/** 명령 하나가 돌 수 있는 최대 시간 — 큰 저장소의 이력 검색은 10분(CLI 기본 상한)을 넘긴다 */
+export const COMMAND_TIMEOUT_MS = 60 * 60_000;
+
+/**
+ * claude 에 더해 주는 환경변수. 백그라운드를 끄지 않으면 CLI 가 긴 명령을 뒤로 넘기고 리뷰를 먼저
+ * 끝낸 뒤 10분만 기다리다 끊어서, 덜 확인한 리뷰가 나온다(20261223 리포트).
+ */
+export const REVIEW_ENV: Readonly<Record<string, string>> = {
+  CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
+  BASH_DEFAULT_TIMEOUT_MS: String(COMMAND_TIMEOUT_MS),
+  BASH_MAX_TIMEOUT_MS: String(COMMAND_TIMEOUT_MS),
+};
+
 export interface ClaudeArgsInput {
   /** 클론한 저장소에서 실행하는지 — false 면 도구를 전부 끄고 프롬프트만으로 답하게 한다 */
   hasRepo: boolean;

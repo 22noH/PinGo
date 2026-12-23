@@ -10,16 +10,22 @@ import type {
 } from '../../../shared/types';
 import { CLAUDE_INSTALL_URL } from '../../../shared/constants';
 import type { AIProvider, AIStreamHandle } from './ai-provider';
-import { buildClaudeArgs, THROTTLE_SETTINGS } from './claude-args';
+import { buildClaudeArgs, COMMAND_TIMEOUT_MS, REVIEW_ENV, THROTTLE_SETTINGS } from './claude-args';
 import { createStreamJsonParser } from './claude-stream-json';
 import { CliCrashError, isCrashExitCode, killTree } from './cli-crash';
 import { resolveCliExecPath, needsShell } from './cli-resolver';
 
 /**
  * 이 시간 동안 출력이 한 줄도 없으면 멈춘 것으로 보고 죽인다 — 안 그러면 리뷰 자리와 클론 슬롯을
- * 무한정 쥔다(20261222: 검증 1건이 2시간 넘게 진행 중). max effort 의 긴 사고는 넘길 만큼 길게.
+ * 무한정 쥔다(20261222: 검증 1건이 2시간 넘게 진행 중).
  */
-const IDLE_TIMEOUT_MS = 30 * 60_000;
+export interface IdleLimits {
+  /** 모델의 답을 기다릴 때 — max effort 의 긴 사고는 넘길 만큼 길게 */
+  quietMs: number;
+  /** 명령이 도는 중일 때 — 명령 자체의 제한보다 길어야 긴 검색을 끊지 않는다 */
+  toolMs: number;
+}
+const IDLE_LIMITS: IdleLimits = { quietMs: 30 * 60_000, toolMs: COMMAND_TIMEOUT_MS + 10 * 60_000 };
 
 /**
  * system 지시문과 설정(호출 간격 훅)을 임시 파일로 써서 경로로 넘긴다.
@@ -49,7 +55,7 @@ function writeArgFiles(system?: string): { system?: string; settings: string; cl
 export class ClaudeCLIProvider implements AIProvider {
   readonly config: ClaudeCLIConfig;
 
-  constructor(config: ClaudeCLIConfig, private readonly idleTimeoutMs = IDLE_TIMEOUT_MS) {
+  constructor(config: ClaudeCLIConfig, private readonly idle: IdleLimits = IDLE_LIMITS) {
     this.config = config;
   }
 
@@ -84,26 +90,12 @@ export class ClaudeCLIProvider implements AIProvider {
     const proc = spawn(
       execPath,
       args,
-      { stdio: ['pipe', 'pipe', 'pipe'], shell: useShell, cwd },
+      { stdio: ['pipe', 'pipe', 'pipe'], shell: useShell, cwd, env: { ...process.env, ...REVIEW_ENV } },
     );
 
     let aborted = false;
     let errored = false;
     let lineBuffer = '';
-
-    let idleTimer: NodeJS.Timeout | undefined;
-    const armIdleTimer = (): void => {
-      clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
-        if (aborted || errored) return;
-        errored = true;
-        const min = Math.round(this.idleTimeoutMs / 60_000);
-        log.warn(`claude-cli: ${min}분간 출력 없음 — 강제 종료 (pid=${proc.pid ?? '-'})`);
-        killTree(proc);
-        onError(new CliCrashError(`claude 응답 없음 (${min}분) — 강제 종료`));
-      }, this.idleTimeoutMs);
-    };
-    armIdleTimer();
 
     const parser = createStreamJsonParser({
       onChunk,
@@ -116,12 +108,27 @@ export class ClaudeCLIProvider implements AIProvider {
       },
     });
 
+    let idleTimer: NodeJS.Timeout | undefined;
+    const armIdleTimer = (): void => {
+      clearTimeout(idleTimer);
+      const limitMs = parser.toolRunning() ? this.idle.toolMs : this.idle.quietMs;
+      idleTimer = setTimeout(() => {
+        if (aborted || errored) return;
+        errored = true;
+        const min = Math.round(limitMs / 60_000);
+        log.warn(`claude-cli: ${min}분간 출력 없음 — 강제 종료 (pid=${proc.pid ?? '-'})`);
+        killTree(proc);
+        onError(new CliCrashError(`claude 응답 없음 (${min}분) — 강제 종료`));
+      }, limitMs);
+    };
+    armIdleTimer();
+
     proc.stdout.on('data', (data: Buffer) => {
-      armIdleTimer();
       lineBuffer += data.toString('utf-8');
       const lines = lineBuffer.split('\n');
       lineBuffer = lines.pop() ?? '';
       for (const line of lines) parser.handleLine(line);
+      armIdleTimer(); // 도구가 도는 중인지 반영하려고 줄을 처리한 뒤에
     });
 
     proc.stderr.on('data', (data: Buffer) => {

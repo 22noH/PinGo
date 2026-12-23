@@ -5,13 +5,14 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { ClaudeCLIProvider } from './claude-cli';
+import { ClaudeCLIProvider, type IdleLimits } from './claude-cli';
+import { COMMAND_TIMEOUT_MS } from './claude-args';
 import { CliCrashError } from './cli-crash';
 
 const skip = process.platform !== 'win32';
 
 /** body 를 실행하는 가짜 claude.cmd 로 리뷰 1건을 돌린다 — npm 설치본(.cmd, shell 경유)과 같은 경로 */
-async function runFake(body: string, idleMs?: number, prompt = 'p'): Promise<{ done?: string; err?: Error; argv: string[] }> {
+async function runFake(body: string, idle?: IdleLimits, prompt = 'p'): Promise<{ done?: string; err?: Error; argv: string[] }> {
   const dir = mkdtempSync(path.join(tmpdir(), 'pingo-fake-'));
   const out = path.join(dir, 'argv.json');
   writeFileSync(path.join(dir, 'fake.js'),
@@ -21,7 +22,7 @@ async function runFake(body: string, idleMs?: number, prompt = 'p'): Promise<{ d
   writeFileSync(cmd, `@"${process.execPath}" "%~dp0fake.js" %*\r\n`);
   try {
     const r = await new Promise<{ done?: string; err?: Error }>((resolve) => {
-      new ClaudeCLIProvider({ type: 'claude-cli', execPath: cmd }, idleMs).streamReview(
+      new ClaudeCLIProvider({ type: 'claude-cli', execPath: cmd }, idle).streamReview(
         prompt, () => undefined, (t) => resolve({ done: t ?? '' }), (err) => resolve({ err }),
       );
     });
@@ -57,7 +58,7 @@ test('최종 결과를 받은 뒤 종료하다 죽으면 그 결과를 쓴다', 
 });
 
 test('출력이 끊긴 채 멈추면 죽이고 CliCrashError 로 알린다', { skip }, async () => {
-  const { err } = await runFake('setInterval(() => undefined, 1000);', 1_500);
+  const { err } = await runFake('setInterval(() => undefined, 1000);', { quietMs: 1_500, toolMs: 60_000 });
   assert.ok(err instanceof CliCrashError, String(err));
   assert.match(err.message, /응답 없음/);
 });
@@ -65,4 +66,21 @@ test('출력이 끊긴 채 멈추면 죽이고 CliCrashError 로 알린다', { s
 test('shell 경유에서도 빈 --tools 값이 claude 까지 전달된다', { skip }, async () => {
   const { argv } = await runFake(`say({ type: 'result', result: 'ok' });`);
   assert.equal(argv[argv.indexOf('--tools') + 1], '');
+});
+
+test('도구가 도는 동안의 침묵은 멈춘 게 아니다 — 긴 검색을 끊지 않는다', { skip }, async () => {
+  const { done, err } = await runFake(`
+    say({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'x' }] } });
+    setTimeout(() => {
+      say({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'x' }] } });
+      say({ type: 'result', result: '끝까지 본 리뷰' });
+    }, 8_000);`, { quietMs: 5_000, toolMs: 60_000 });
+  assert.equal(err, undefined);
+  assert.equal(done, '끝까지 본 리뷰');
+});
+
+test('백그라운드 금지·명령 제한 시간이 claude 의 환경변수로 전달된다', { skip }, async () => {
+  const { done } = await runFake(`say({ type: 'result', result:
+    [process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS, process.env.BASH_MAX_TIMEOUT_MS, !!process.env.PATH].join() });`);
+  assert.equal(done, `1,${COMMAND_TIMEOUT_MS},true`);
 });
