@@ -12,7 +12,7 @@ import { CLAUDE_INSTALL_URL } from '../../../shared/constants';
 import type { AIProvider, AIStreamHandle } from './ai-provider';
 import { buildClaudeArgs, COMMAND_TIMEOUT_MS, REVIEW_ENV, THROTTLE_SETTINGS } from './claude-args';
 import { createStreamJsonParser } from './claude-stream-json';
-import { CliCrashError, isCrashExitCode, killTree } from './cli-crash';
+import { CliCrashError, hasCrashReport, isCrashExitCode, killTree } from './cli-crash';
 import { resolveCliExecPath, needsShell } from './cli-resolver';
 
 /**
@@ -24,8 +24,14 @@ export interface IdleLimits {
   quietMs: number;
   /** 명령이 도는 중일 때 — 명령 자체의 제한보다 길어야 긴 검색을 끊지 않는다 */
   toolMs: number;
+  /** 충돌 보고를 찍은 뒤 스스로 종료하기를 기다릴 때 — 정상이면 1초쯤이면 끝난다 */
+  crashMs: number;
 }
-const IDLE_LIMITS: IdleLimits = { quietMs: 30 * 60_000, toolMs: COMMAND_TIMEOUT_MS + 10 * 60_000 };
+const IDLE_LIMITS: IdleLimits = {
+  quietMs: 30 * 60_000,
+  toolMs: COMMAND_TIMEOUT_MS + 10 * 60_000,
+  crashMs: 10_000,
+};
 
 /**
  * system 지시문과 설정(호출 간격 훅)을 임시 파일로 써서 경로로 넘긴다.
@@ -54,9 +60,11 @@ function writeArgFiles(system?: string): { system?: string; settings: string; cl
 
 export class ClaudeCLIProvider implements AIProvider {
   readonly config: ClaudeCLIConfig;
+  private readonly idle: IdleLimits;
 
-  constructor(config: ClaudeCLIConfig, private readonly idle: IdleLimits = IDLE_LIMITS) {
+  constructor(config: ClaudeCLIConfig, idle: Partial<IdleLimits> = {}) {
     this.config = config;
+    this.idle = { ...IDLE_LIMITS, ...idle };
   }
 
   streamReview(
@@ -123,6 +131,20 @@ export class ClaudeCLIProvider implements AIProvider {
     };
     armIdleTimer();
 
+    let crashTimer: NodeJS.Timeout | undefined;
+    const armCrashTimer = (): void => {
+      crashTimer = setTimeout(() => {
+        if (aborted || errored) return;
+        errored = true; // 뒤이어 오는 close 가 다시 보고하지 않게
+        clearTimeout(idleTimer);
+        log.warn(`claude-cli: 충돌 후 종료되지 않음 — 강제 종료 (pid=${proc.pid ?? '-'})`);
+        killTree(proc);
+        const final = parser.finalText();
+        if (final !== undefined) onDone(final);
+        else onError(new CliCrashError('claude 충돌 후 종료되지 않음 — 강제 종료'));
+      }, this.idle.crashMs);
+    };
+
     proc.stdout.on('data', (data: Buffer) => {
       lineBuffer += data.toString('utf-8');
       const lines = lineBuffer.split('\n');
@@ -131,13 +153,18 @@ export class ClaudeCLIProvider implements AIProvider {
       armIdleTimer(); // 도구가 도는 중인지 반영하려고 줄을 처리한 뒤에
     });
 
+    let stderrTail = '';
     proc.stderr.on('data', (data: Buffer) => {
-      log.warn(`claude-cli[stderr]: ${data.toString('utf-8').trim()}`);
+      const text = data.toString('utf-8');
+      log.warn(`claude-cli[stderr]: ${text.trim()}`);
+      stderrTail = (stderrTail + text).slice(-4_000); // 보고가 여러 조각으로 나뉘어 온다
+      if (crashTimer === undefined && hasCrashReport(stderrTail)) armCrashTimer();
     });
 
     proc.on('error', (err: NodeJS.ErrnoException) => {
       errored = true;
       clearTimeout(idleTimer);
+      clearTimeout(crashTimer);
       files?.cleanup();
       if (err.code === 'ENOENT') {
         onError(
@@ -153,6 +180,7 @@ export class ClaudeCLIProvider implements AIProvider {
 
     proc.on('close', (code: number | null) => {
       clearTimeout(idleTimer);
+      clearTimeout(crashTimer);
       files?.cleanup();
       if (lineBuffer.length > 0) {
         parser.handleLine(lineBuffer);
@@ -196,6 +224,7 @@ export class ClaudeCLIProvider implements AIProvider {
         if (proc.exitCode !== null) return;
         aborted = true;
         clearTimeout(idleTimer);
+        clearTimeout(crashTimer);
         killTree(proc);
         log.info('claude-cli: 중단 요청 — 프로세스 종료');
       },

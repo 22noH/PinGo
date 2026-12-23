@@ -13,6 +13,14 @@ export function isCrashExitCode(code: number | null): boolean {
   return code !== null && (code >>> 0) >= NTSTATUS_ERROR_MIN;
 }
 
+/**
+ * stderr 에 실행기(Bun)의 충돌 보고가 있는지. 보안 프로그램 DLL 안에서 죽으면 보고만 찍고
+ * 프로세스가 끝나지 않을 때가 있어(20261223), 종료 코드만 기다리면 리뷰가 멈춘다.
+ */
+export function hasCrashReport(stderr: string): boolean {
+  return /oh no: (Bun has crashed|multiple threads are crashing)/.test(stderr);
+}
+
 export class CliCrashError extends Error {
   constructor(message: string) {
     super(message);

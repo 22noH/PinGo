@@ -12,7 +12,7 @@ import { CliCrashError } from './cli-crash';
 const skip = process.platform !== 'win32';
 
 /** body 를 실행하는 가짜 claude.cmd 로 리뷰 1건을 돌린다 — npm 설치본(.cmd, shell 경유)과 같은 경로 */
-async function runFake(body: string, idle?: IdleLimits, prompt = 'p'): Promise<{ done?: string; err?: Error; argv: string[] }> {
+async function runFake(body: string, idle?: Partial<IdleLimits>, prompt = 'p'): Promise<{ done?: string; err?: Error; argv: string[] }> {
   const dir = mkdtempSync(path.join(tmpdir(), 'pingo-fake-'));
   const out = path.join(dir, 'argv.json');
   writeFileSync(path.join(dir, 'fake.js'),
@@ -61,6 +61,39 @@ test('출력이 끊긴 채 멈추면 죽이고 CliCrashError 로 알린다', { s
   const { err } = await runFake('setInterval(() => undefined, 1000);', { quietMs: 1_500, toolMs: 60_000 });
   assert.ok(err instanceof CliCrashError, String(err));
   assert.match(err.message, /응답 없음/);
+});
+
+// 20261223 리뷰 서버: 충돌 보고만 찍고 프로세스가 남아, 도구가 도는 줄 알고 1시간 넘게 기다렸다.
+// 실제 로그처럼 보고가 여러 조각으로 나뉘어 온다.
+const CRASH_REPORT = `
+  process.stderr.write('panic(thread 21848): Segmentation fault at address 0xFFFFFFFFFFFFFFF8\\noh no: Bun has cra');
+  setTimeout(() => process.stderr.write('shed. This indicates a bug in Bun, not your code.\\n'), 200);`;
+
+test('충돌 보고를 찍고도 종료되지 않으면 바로 죽이고 CliCrashError', { skip }, async () => {
+  const started = Date.now();
+  const { err } = await runFake(`
+    say({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'x' }] } });
+    ${CRASH_REPORT}
+    setInterval(() => undefined, 1000);`, { quietMs: 15_000, toolMs: 15_000, crashMs: 1_000 });
+  assert.ok(err instanceof CliCrashError, String(err));
+  assert.match(err.message, /충돌/);
+  assert.ok(Date.now() - started < 10_000, '응답 없음 제한까지 기다리지 않는다');
+});
+
+test('최종 결과를 받은 뒤 충돌하고 종료되지 않으면 그 결과를 쓴다', { skip }, async () => {
+  const { done, err } = await runFake(`
+    say({ type: 'result', result: '리뷰 본문' });
+    ${CRASH_REPORT}
+    setInterval(() => undefined, 1000);`, { quietMs: 15_000, toolMs: 15_000, crashMs: 1_000 });
+  assert.equal(err, undefined);
+  assert.equal(done, '리뷰 본문');
+});
+
+test('충돌 보고 뒤 스스로 종료하면 종료 코드로 알린다', { skip }, async () => {
+  const { err } = await runFake(`${CRASH_REPORT}
+    setTimeout(() => process.exit(3221225477), 500);`, { crashMs: 10_000 });
+  assert.ok(err instanceof CliCrashError, String(err));
+  assert.match(err.message, /0xC0000005/);
 });
 
 test('shell 경유에서도 빈 --tools 값이 claude 까지 전달된다', { skip }, async () => {
