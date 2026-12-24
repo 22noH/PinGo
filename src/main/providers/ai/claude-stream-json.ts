@@ -11,6 +11,8 @@
 interface ContentBlock {
   type: string;
   text?: string;
+  /** tool_use 의 도구 이름 */
+  name?: string;
   /** tool_use 의 id / tool_result 가 가리키는 tool_use 의 id */
   id?: string;
   tool_use_id?: string;
@@ -37,6 +39,16 @@ export interface StreamJsonParser {
   errored(): boolean;
   /** 도구 호출의 결과를 기다리는 중인지 — 이때의 침묵은 멈춘 게 아니라 명령이 도는 것이다 */
   toolRunning(): boolean;
+  /** 지금까지 부른 도구의 이름별 횟수 */
+  toolCounts(): Record<string, number>;
+}
+
+/** 로그용 표기 — 예: `도구 18회 (Read 9, Grep 6, Bash 3)`. 많은 순, 같으면 이름순 */
+export function formatToolCounts(counts: Record<string, number>): string {
+  const entries = Object.entries(counts).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+  if (entries.length === 0) return '도구 0회';
+  const total = entries.reduce((sum, [, n]) => sum + n, 0);
+  return `도구 ${total}회 (${entries.map(([name, n]) => `${name} ${n}`).join(', ')})`;
 }
 
 export function createStreamJsonParser(cb: {
@@ -48,11 +60,24 @@ export function createStreamJsonParser(cb: {
   let streamed = '';
   const results: string[] = [];
   const runningTools = new Set<string>();
+  const countedTools = new Set<string>();
+  const counts: Record<string, number> = {};
   let errored = false;
 
   const emit = (text: string): void => {
     streamed += text;
     cb.onChunk(text);
+  };
+
+  const countTool = (c: ContentBlock): void => {
+    if (c.id) {
+      runningTools.add(c.id);
+      // 같은 호출이 여러 이벤트에 실려 와도 한 번만 센다
+      if (countedTools.has(c.id)) return;
+      countedTools.add(c.id);
+    }
+    const name = c.name ?? '기타';
+    counts[name] = (counts[name] ?? 0) + 1;
   };
 
   const handleLine = (line: string): void => {
@@ -70,7 +95,7 @@ export function createStreamJsonParser(cb: {
     if (event.type === 'assistant' && Array.isArray(content)) {
       for (const c of content) {
         if (c.type === 'text' && typeof c.text === 'string' && c.text.length > 0) emit(c.text);
-        if (c.type === 'tool_use' && c.id) runningTools.add(c.id);
+        if (c.type === 'tool_use') countTool(c);
       }
       return;
     }
@@ -109,5 +134,6 @@ export function createStreamJsonParser(cb: {
     streamedText: () => streamed,
     errored: () => errored,
     toolRunning: () => runningTools.size > 0,
+    toolCounts: () => ({ ...counts }),
   };
 }

@@ -11,7 +11,7 @@ import type {
 import { CLAUDE_INSTALL_URL } from '../../../shared/constants';
 import type { AIProvider, AIStreamHandle } from './ai-provider';
 import { buildClaudeArgs, COMMAND_TIMEOUT_MS, REVIEW_ENV, THROTTLE_SETTINGS } from './claude-args';
-import { createStreamJsonParser } from './claude-stream-json';
+import { createStreamJsonParser, formatToolCounts } from './claude-stream-json';
 import { CliCrashError, hasCrashReport, isCrashExitCode, killTree } from './cli-crash';
 import { resolveCliExecPath, needsShell } from './cli-resolver';
 
@@ -95,6 +95,7 @@ export class ClaudeCLIProvider implements AIProvider {
       `${cwd ? ` cwd=${cwd}` : ' tools=off'}${files?.system ? ' system=file' : ''}`,
     );
 
+    const startedAt = Date.now();
     const proc = spawn(
       execPath,
       args,
@@ -186,6 +187,8 @@ export class ClaudeCLIProvider implements AIProvider {
         parser.handleLine(lineBuffer);
         lineBuffer = '';
       }
+      // 충돌·중단으로 끝난 실행도 남긴다 — 리뷰마다 도구를 몇 번 불렀는지 비교하는 기준이다
+      log.info(`claude-cli: 끝 — ${Math.round((Date.now() - startedAt) / 1000)}초, ${formatToolCounts(parser.toolCounts())}`);
       if (aborted) {
         log.info('claude-cli: aborted by user');
         return;

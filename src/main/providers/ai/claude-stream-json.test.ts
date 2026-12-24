@@ -2,7 +2,7 @@
 // 잘못 잇지 않고, result 의 최종 텍스트를 리뷰로 삼는지.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createStreamJsonParser } from './claude-stream-json';
+import { createStreamJsonParser, formatToolCounts } from './claude-stream-json';
 
 const ev = (o: unknown): string => JSON.stringify(o);
 const assistantText = (text: string): string =>
@@ -90,4 +90,18 @@ test('도구 실행 중인지 안다 — 결과가 올 때까지 true', () => {
   assert.equal(p.toolRunning(), true, '아직 b 가 남았다');
   p.handleLine(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'b' }] } }));
   assert.equal(p.toolRunning(), false);
+});
+
+test('도구 호출을 이름별로 센다 — 같은 id 는 한 번만', () => {
+  const h = harness();
+  const use = (id: string, name: string): string =>
+    ev({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name }] } });
+  for (const [id, name] of [['a', 'Read'], ['b', 'Grep'], ['b', 'Grep'], ['c', 'Read']]) h.parser.handleLine(use(id, name));
+  assert.deepEqual(h.parser.toolCounts(), { Read: 2, Grep: 1 });
+});
+
+test('도구 횟수 표기 — 많은 순, 같으면 이름순', () => {
+  assert.equal(formatToolCounts({}), '도구 0회');
+  assert.equal(formatToolCounts({ Grep: 6, Read: 9, Bash: 3 }), '도구 18회 (Read 9, Grep 6, Bash 3)');
+  assert.equal(formatToolCounts({ Read: 2, Bash: 2 }), '도구 4회 (Bash 2, Read 2)');
 });
